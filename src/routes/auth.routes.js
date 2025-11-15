@@ -1,114 +1,124 @@
-// src/routes/auth.routes.js
-const express = require("express");
-const prisma = require("../services/prisma"); // Import prisma
-const { generateToken } = require("../services/jwt"); // Import jwt utility
-const bcrypt = require("bcrypt");
-
+const express = require('express');
 const router = express.Router();
+const bcrypt = require('bcrypt');
+const prisma = require('../services/prisma');
+const { generateToken } = require('../services/jwt');
+const { validate, schemas } = require('../utils/validators');
+const { ConflictError, AuthenticationError, NotFoundError } = require('../utils/errors');
+const logger = require('../utils/logger');
 
-// Temporary route to get a test JWT for local development (UNPROTECTED)
-// This is the /api/auth/test-token endpoint
-router.get("/test-token", async (req, res, next) => {
+// @route   POST /api/auth/register
+// @desc    Register new user
+// @access  Public
+router.post('/register', validate(schemas.register), async (req, res, next) => {
   try {
-    let user = await prisma.user.findFirst(); // Try to find any existing user
+    const { email, password, name } = req.body;
 
-    if (!user) {
-      // If no user exists, create a dummy one for testing
-      user = await prisma.user.create({
-        data: {
-          email: "testuser@example.com",
-          name: "Test User",
-          password: "Test123",
-        },
-      });
-      console.log("Created a dummy user for testing:", user.email);
-    }
-
-    const token = generateToken({ userId: user.id, email: user.email });
-    res.json({
-      message: "Test token generated successfully",
-      token,
-      user: { id: user.id, email: user.email, name: user.name },
+    // Check if user already exists
+    const existingUser = await prisma.user.findUnique({
+      where: { email },
     });
-  } catch (error) {
-    console.error("Error generating test token:", error);
-    next(error); // Pass error to global error handler
-  }
-});
 
-
-//register route
-router.post("/register", async (req, res) => {
-  try {
-    //regex for valid email
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const { name, email, password } = req.body;
-    if (!email || !password) {
-      return res
-        .status(400)
-        .json({ message: "Email and password are required" });
-    }
-
-    if (!emailRegex.test(email)) {
-      return res.status(400).json({ message: "Please provide valid email" });
-    }
-    const existingUser = await prisma.user.findUnique({ where: { email } });
     if (existingUser) {
-      return res.status(409).json({ message: "Email already registered" });
+      throw new ConflictError('User with this email already exists');
     }
 
-    //hash password
-    const hashedPassword = await bcrypt.hash(password, 10);
+    // Hash password
+    const hashedPassword = await bcrypt.hash(password, 12);
 
-    const newUser = await prisma.user.create({
+    // Create user
+    const user = await prisma.user.create({
       data: {
-        name: name || "New User",
         email,
-        password: hashedPassword,
+        hashedPassword,
+        name,
+      },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        createdAt: true,
       },
     });
 
-    const token = generateToken({ userId: newUser.id, email: newUser.email });
+    // Generate JWT
+    const token = generateToken({ userId: user.id, email: user.email });
+
+    logger.info(`User registered: ${user.email}`);
 
     res.status(201).json({
-      message: "User registered successfully",
-      token,
-      user: { id: newUser.id, email: newUser.email, name: newUser.name },
+      success: true,
+      message: 'User registered successfully',
+      data: {
+        user,
+        token,
+      },
     });
-  } catch (err) {
-    console.error("Error registering: ", err);
+  } catch (error) {
+    next(error);
   }
 });
 
-
-//login route
-router.post("/login", async (req, res) => {
+// @route   POST /api/auth/login
+// @desc    Login user
+// @access  Public
+router.post('/login', validate(schemas.login), async (req, res, next) => {
   try {
-    const { name, email, password } = req.body;
-    if (!email || !password) {
-      return res.status(401).json({ message: "Please provide credentials" });
-    }
-    const user = await prisma.user.findUnique({ where: { email } });
+    const { email, password } = req.body;
+
+    // Find user
+    const user = await prisma.user.findUnique({
+      where: { email },
+    });
+
     if (!user) {
-      return res
-        .status(401)
-        .json({ message: "Invaild Credentials Email not registered" });
+      throw new NotFoundError('Invalid email or password');
     }
 
-    const isPasswordValid = await bcrypt.compare(password, user.password);
+    // Verify password
+    const isPasswordValid = await bcrypt.compare(password, user.hashedPassword);
+
     if (!isPasswordValid) {
-      return res.status(401).json({ message: "Invalid credentials" });
+      throw new AuthenticationError('Invalid email or password');
     }
 
+    // Generate JWT
     const token = generateToken({ userId: user.id, email: user.email });
 
-    res.status(200).json({
-      message: "Logged in successfully",
-      token,
-      user: { id: user.id, email: user.email, name: user.name },
+    logger.info(`User logged in: ${user.email}`);
+
+    res.json({
+      success: true,
+      message: 'Login successful',
+      data: {
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          createdAt: user.createdAt,
+        },
+        token,
+      },
     });
-  } catch (err) {
-    console.err("Error: ", err);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @route   GET /api/auth/me
+// @desc    Get current user
+// @access  Private
+const authMiddleware = require('../middlewares/auth');
+router.get('/me', authMiddleware, async (req, res, next) => {
+  try {
+    res.json({
+      success: true,
+      data: {
+        user: req.user,
+      },
+    });
+  } catch (error) {
+    next(error);
   }
 });
 
